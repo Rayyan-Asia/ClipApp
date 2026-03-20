@@ -1,0 +1,177 @@
+import Foundation
+import ScreenCaptureKit
+import VideoToolbox
+import CoreMedia
+import CoreVideo
+
+/// Captures the primary display using ScreenCaptureKit and encodes frames with
+/// VideoToolbox H.264 (M1 hardware media engine). Encoded sample buffers are
+/// pushed into the shared CircularBuffer.
+@MainActor
+final class ScreenRecorder: NSObject, ObservableObject {
+
+    // MARK: - State
+
+    @Published private(set) var isRunning = false
+    @Published private(set) var statusMessage = "Idle"
+
+    // MARK: - Dependencies
+
+    private let circularBuffer: CircularBuffer
+
+    // MARK: - SCK objects
+
+    private var stream: SCStream?
+    private var streamOutput: StreamOutput?
+
+    // MARK: - VideoToolbox
+
+    private var compressionSession: VTCompressionSession?
+
+    // MARK: - Config
+
+    private let targetFPS: Int = 30
+    private let bitrateBPS: Int = 8_000_000   // 8 Mbps
+
+    // MARK: - Init
+
+    init(circularBuffer: CircularBuffer) {
+        self.circularBuffer = circularBuffer
+        super.init()
+    }
+
+    // MARK: - Public API
+
+    func startCapture() async throws {
+        guard !isRunning else { return }
+
+        // 1. Pick the main display
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else {
+            throw RecorderError.noDisplay
+        }
+
+        // 2. Build stream config
+        let cfg = SCStreamConfiguration()
+        cfg.width  = display.width  * 2   // Retina
+        cfg.height = display.height * 2
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+        cfg.queueDepth = 6
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = true
+
+        // 3. Create VTCompressionSession (hardware H.264)
+        try setupCompressionSession(width: cfg.width, height: cfg.height)
+
+        // 4. Start SCStream
+        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+        let output = StreamOutput(encoder: self)
+        self.streamOutput = output
+
+        let s = SCStream(filter: filter, configuration: cfg, delegate: nil)
+        try s.addStreamOutput(output, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
+        try await s.startCapture()
+        self.stream = s
+
+        isRunning = true
+        statusMessage = "Recording"
+    }
+
+    func stopCapture() async {
+        guard isRunning else { return }
+        try? await stream?.stopCapture()
+        stream = nil
+        streamOutput = nil
+        VTCompressionSessionInvalidate(compressionSession!)
+        compressionSession = nil
+        isRunning = false
+        statusMessage = "Idle"
+    }
+
+    // MARK: - VideoToolbox setup
+
+    private func setupCompressionSession(width: Int, height: Int) throws {
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: [
+                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
+            ] as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session
+        )
+        guard status == noErr, let session else {
+            throw RecorderError.vtSessionFailed(status)
+        }
+
+        // Configure session
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime,           value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                             value: NSNumber(value: bitrateBPS))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
+                             value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_H264EntropyMode,
+                             value: kVTH264EntropyMode_CABAC)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+
+        self.compressionSession = session
+    }
+
+    // MARK: - Frame encoding
+
+    nonisolated func encodeFrame(_ sampleBuffer: CMSampleBuffer) {
+        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let duration = CMSampleBufferGetDuration(sampleBuffer)
+
+        Task { @MainActor in
+            guard let session = self.compressionSession else { return }
+            let buf = self.circularBuffer
+
+            VTCompressionSessionEncodeFrame(
+                session,
+                imageBuffer: imageBuffer,
+                presentationTimeStamp: pts,
+                duration: duration,
+                frameProperties: nil,
+                infoFlagsOut: nil
+            ) { status, _, encoded in
+                guard status == noErr, let encoded else { return }
+                buf.append(encoded, track: .video)
+            }
+        }
+    }
+
+    // MARK: - Errors
+
+    enum RecorderError: LocalizedError {
+        case noDisplay
+        case vtSessionFailed(OSStatus)
+
+        var errorDescription: String? {
+            switch self {
+            case .noDisplay: return "No display found."
+            case .vtSessionFailed(let s): return "VTCompressionSession failed: \(s)"
+            }
+        }
+    }
+}
+
+// MARK: - SCStreamOutput bridge (must be non-isolated)
+
+private final class StreamOutput: NSObject, SCStreamOutput {
+    private weak var encoder: ScreenRecorder?
+    init(encoder: ScreenRecorder) { self.encoder = encoder }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        encoder?.encodeFrame(sampleBuffer)
+    }
+}

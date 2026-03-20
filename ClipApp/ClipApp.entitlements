@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Required for ScreenCaptureKit on macOS 13+ -->
+	<key>com.apple.security.screen-capture</key>
+	<true/>
+
+	<!-- Microphone access -->
+	<key>com.apple.security.device.microphone</key>
+	<true/>
+
+	<!-- CoreAudio system audio tap (process tap) -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+
+	<!-- Write clips to ~/Movies/Clips -->
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.downloads.read-write</key>
+	<false/>
+
+	<!-- App Sandbox — disable for direct hardware access (required for CoreAudio tap) -->
+	<!-- Set to true and add com.apple.security.temporary-exception.audio-unit-host if distributing via MAS -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+</dict>
+</plist>

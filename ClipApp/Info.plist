@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- No main window — menu bar only -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>CFBundleName</key>
+	<string>ClipApp</string>
+	<key>CFBundleDisplayName</key>
+	<string>ClipApp</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.clipapp.ClipApp</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleExecutable</key>
+	<string>ClipApp</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.3</string>
+
+	<!-- Privacy usage strings required for notarisation / App Store -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ClipApp records your microphone so clips include game / voice audio.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>ClipApp needs screen capture permission to record gameplay.</string>
+
+	<!-- Allow user notifications -->
+	<key>NSUserNotificationAlertStyle</key>
+	<string>banner</string>
+</dict>
+</plist>
