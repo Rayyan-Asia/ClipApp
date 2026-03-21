@@ -84,22 +84,8 @@ final class AudioCapture: NSObject, ObservableObject {
 
     /// Returns all available audio input devices (microphones).
     static func availableInputDevices() -> [(uid: String, name: String)] {
-        var propAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject),
-                                             &propAddress, 0, nil, &dataSize) == noErr else { return [] }
-
-        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
-        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
-                                         &propAddress, 0, nil, &dataSize, &deviceIDs) == noErr else { return [] }
-
         var results: [(uid: String, name: String)] = []
-        for id in deviceIDs {
+        for id in allDeviceIDs() {
             // Check if device has input channels
             var inputScope = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyStreamConfiguration,
@@ -109,36 +95,17 @@ final class AudioCapture: NSObject, ObservableObject {
             var bufListSize: UInt32 = 0
             guard AudioObjectGetPropertyDataSize(id, &inputScope, 0, nil, &bufListSize) == noErr,
                   bufListSize > 0 else { continue }
-
             let bufListPtr = UnsafeMutablePointer<AudioBufferList>.allocate(capacity: 1)
             defer { bufListPtr.deallocate() }
             guard AudioObjectGetPropertyData(id, &inputScope, 0, nil, &bufListSize, bufListPtr) == noErr else { continue }
-            let inputChannels = (0..<Int(bufListPtr.pointee.mNumberBuffers)).reduce(0) { total, i in
-                total + Int(UnsafeMutableAudioBufferListPointer(bufListPtr)[i].mNumberChannels)
+            let inputChannels = (0..<Int(bufListPtr.pointee.mNumberBuffers)).reduce(0) {
+                $0 + Int(UnsafeMutableAudioBufferListPointer(bufListPtr)[$1].mNumberChannels)
             }
             guard inputChannels > 0 else { continue }
 
-            // Get UID
-            var uidProp = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceUID,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var uid: CFString = "" as CFString
-            var uidSize = UInt32(MemoryLayout<CFString>.size)
-            guard AudioObjectGetPropertyData(id, &uidProp, 0, nil, &uidSize, &uid) == noErr else { continue }
-
-            // Get name
-            var nameProp = AudioObjectPropertyAddress(
-                mSelector: kAudioObjectPropertyName,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var name: CFString = "" as CFString
-            var nameSize = UInt32(MemoryLayout<CFString>.size)
-            guard AudioObjectGetPropertyData(id, &nameProp, 0, nil, &nameSize, &name) == noErr else { continue }
-
-            results.append((uid: uid as String, name: name as String))
+            guard let uid = stringProperty(kAudioDevicePropertyDeviceUID, of: id),
+                  let name = stringProperty(kAudioObjectPropertyName, of: id) else { continue }
+            results.append((uid: uid, name: name))
         }
         return results
     }
@@ -152,11 +119,26 @@ final class AudioCapture: NSObject, ObservableObject {
 
         let input = engine.inputNode
 
-        // Set the selected input device on the AudioUnit if non-default.
+        // Resolve which mic device to use.
         let selectedUID = AppSettings.shared.selectedMicDeviceUID
-        print("[AudioCapture] Selected mic device UID: '\(selectedUID)'")
-        if selectedUID != "default",
-           let deviceID = Self.audioDeviceID(forUID: selectedUID) {
+        let resolvedUID: String?
+        if selectedUID == "default" {
+            // When set to "default", prefer the built-in microphone to avoid
+            // switching Bluetooth headphones from A2DP to HFP (which destroys
+            // audio output quality). Only fall back to the system default if
+            // no built-in mic is found.
+            resolvedUID = Self.builtInMicUID()
+            if let uid = resolvedUID {
+                print("[AudioCapture] Resolved 'default' to built-in mic: '\(uid)'")
+            } else {
+                print("[AudioCapture] No built-in mic found, using system default")
+            }
+        } else {
+            resolvedUID = selectedUID
+            print("[AudioCapture] Selected mic device UID: '\(selectedUID)'")
+        }
+
+        if let uid = resolvedUID, let deviceID = Self.audioDeviceID(forUID: uid) {
             var devID = deviceID
             let setStatus = AudioUnitSetProperty(
                 input.audioUnit!,
@@ -171,30 +153,64 @@ final class AudioCapture: NSObject, ObservableObject {
             }
         }
 
-        // Use the engine's own negotiated format — NOT a separate CoreAudio query.
-        // AVAudioEngine may negotiate a different sample rate (e.g. 48000) than what
-        // CoreAudio reports as the device's nominal rate (e.g. 44100). The tap format
-        // MUST match what the engine's input node actually outputs.
-        let hwFormat = input.outputFormat(forBus: 0)
+        // Query the ACTUAL hardware sample rate from the Audio Unit's input scope
+        // (bus 1 = hardware input side of the AUHAL). AVAudioEngine's
+        // inputNode.outputFormat(forBus:) can report a rate that doesn't match
+        // the hardware (e.g. 48 kHz when the mic runs at 44.1 kHz), causing
+        // "Format mismatch / config change pending" and a failed tap.
+        let au = input.audioUnit!
+        var hardwareASBD = AudioStreamBasicDescription()
+        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let queryStatus = AudioUnitGetProperty(
+            au,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            1, // bus 1 = hardware input side of AUHAL
+            &hardwareASBD,
+            &asbdSize
+        )
 
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+        let hwRate: Double
+        let hwChannels: UInt32
+        if queryStatus == noErr, hardwareASBD.mSampleRate > 0 {
+            hwRate = hardwareASBD.mSampleRate
+            hwChannels = max(1, hardwareASBD.mChannelsPerFrame)
+            print("[AudioCapture] Hardware mic format: \(hwRate) Hz, \(hwChannels) ch")
+        } else {
+            // Fallback to engine's reported format
+            let engineFmt = input.outputFormat(forBus: 0)
+            hwRate = engineFmt.sampleRate
+            hwChannels = max(1, engineFmt.channelCount)
+            print("[AudioCapture] Could not query hardware format (status \(queryStatus)), using engine: \(hwRate) Hz, \(hwChannels) ch")
+        }
+
+        guard hwRate > 0 else {
             throw NSError(domain: "AudioCapture", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "Input node has invalid format"])
         }
 
-        print("[AudioCapture] Engine negotiated format: \(hwFormat)")
+        // Create tap format that matches the actual hardware — avoids the
+        // "Format mismatch / config change pending" error.
+        let tapFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwRate,
+            channels: hwChannels,
+            interleaved: false
+        )!
 
-        // Target: same sample rate as engine, stereo, float32
+        print("[AudioCapture] Installing tap at \(hwRate) Hz, \(hwChannels) ch")
+
+        // Target: same sample rate, stereo, float32
         let outputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: hwFormat.sampleRate,
+            sampleRate: hwRate,
             channels: 2,
             interleaved: false
         )!
 
         // Create converter if channel count or format differs.
-        if hwFormat != outputFormat {
-            micConverter = AVAudioConverter(from: hwFormat, to: outputFormat)
+        if tapFormat != outputFormat {
+            micConverter = AVAudioConverter(from: tapFormat, to: outputFormat)
         } else {
             micConverter = nil
         }
@@ -203,8 +219,8 @@ final class AudioCapture: NSObject, ObservableObject {
         nonisolated(unsafe) var micTapCount = 0
         nonisolated(unsafe) var micConvertFailCount = 0
 
-        // Install tap using the engine's own format — guaranteed to match.
-        input.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { [weak self] pcmBuffer, time in
+        // Install tap using the actual hardware format — prevents mismatch.
+        input.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { [weak self] pcmBuffer, time in
             guard let self else { return }
             micTapCount += 1
             if micTapCount <= 3 || micTapCount % 500 == 0 {
@@ -226,8 +242,8 @@ final class AudioCapture: NSObject, ObservableObject {
         try engine.start()
     }
 
-    /// Resolves a device UID string to an AudioDeviceID by scanning all devices.
-    private static func audioDeviceID(forUID uid: String) -> AudioDeviceID? {
+    /// Returns all audio device IDs on the system.
+    private static func allDeviceIDs() -> [AudioDeviceID] {
         var propAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -235,22 +251,67 @@ final class AudioCapture: NSObject, ObservableObject {
         )
         var dataSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject),
-                                             &propAddress, 0, nil, &dataSize) == noErr else { return nil }
+                                             &propAddress, 0, nil, &dataSize) == noErr else { return [] }
         let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
         var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
-                                         &propAddress, 0, nil, &dataSize, &deviceIDs) == noErr else { return nil }
+                                         &propAddress, 0, nil, &dataSize, &deviceIDs) == noErr else { return [] }
+        return deviceIDs
+    }
 
-        for id in deviceIDs {
-            var uidProp = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceUID,
+    /// Returns a string property for a given device.
+    private static func stringProperty(_ selector: AudioObjectPropertySelector,
+                                       of device: AudioDeviceID) -> String? {
+        var prop = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.size)
+        guard AudioObjectGetPropertyData(device, &prop, 0, nil, &size, &value) == noErr else { return nil }
+        return value as String
+    }
+
+    /// Resolves a device UID string to an AudioDeviceID.
+    private static func audioDeviceID(forUID uid: String) -> AudioDeviceID? {
+        allDeviceIDs().first { stringProperty(kAudioDevicePropertyDeviceUID, of: $0) == uid }
+    }
+
+    /// Returns the UID of the built-in microphone, if present.
+    static func builtInMicUID() -> String? {
+        for id in allDeviceIDs() {
+            // Check transport type — built-in devices use kAudioDeviceTransportTypeBuiltIn
+            var transportType: UInt32 = 0
+            var transportSize = UInt32(MemoryLayout<UInt32>.size)
+            var transportProp = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            var cfUID: CFString = "" as CFString
-            var uidSize = UInt32(MemoryLayout<CFString>.size)
-            guard AudioObjectGetPropertyData(id, &uidProp, 0, nil, &uidSize, &cfUID) == noErr else { continue }
-            if (cfUID as String) == uid { return id }
+            guard AudioObjectGetPropertyData(id, &transportProp, 0, nil, &transportSize, &transportType) == noErr,
+                  transportType == kAudioDeviceTransportTypeBuiltIn else { continue }
+
+            // Check it has input channels
+            var inputScope = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var bufListSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &inputScope, 0, nil, &bufListSize) == noErr,
+                  bufListSize > 0 else { continue }
+            let bufListPtr = UnsafeMutablePointer<AudioBufferList>.allocate(capacity: 1)
+            defer { bufListPtr.deallocate() }
+            guard AudioObjectGetPropertyData(id, &inputScope, 0, nil, &bufListSize, bufListPtr) == noErr else { continue }
+            let inputChannels = (0..<Int(bufListPtr.pointee.mNumberBuffers)).reduce(0) {
+                $0 + Int(UnsafeMutableAudioBufferListPointer(bufListPtr)[$1].mNumberChannels)
+            }
+            guard inputChannels > 0 else { continue }
+
+            if let uid = stringProperty(kAudioDevicePropertyDeviceUID, of: id) {
+                return uid
+            }
         }
         return nil
     }

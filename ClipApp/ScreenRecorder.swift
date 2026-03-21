@@ -47,7 +47,9 @@ final class ScreenRecorder: NSObject, ObservableObject {
     func startCapture() async throws {
         guard !isRunning else { return }
 
-        // 1. Pick the main display
+        let s = AppSettings.shared
+
+        // 1. Pick the main display (also triggers the Screen Recording permission prompt)
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else {
             throw RecorderError.noDisplay
@@ -61,10 +63,33 @@ final class ScreenRecorder: NSObject, ObservableObject {
         cfg.queueDepth = 6
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = true
+
+        // System audio via SCK
         if #available(macOS 13.0, *) {
-            cfg.capturesAudio = true
-            cfg.sampleRate = 44100
+            cfg.capturesAudio = s.isSystemAudioEnabled
+            cfg.sampleRate = 48000
             cfg.channelCount = 2
+            cfg.excludesCurrentProcessAudio = false
+        }
+
+        // Microphone via SCK — avoids AVAudioEngine which disrupts SCK audio
+        // delivery on macOS Tahoe and triggers Bluetooth HFP switching.
+        if #available(macOS 15.0, *) {
+            cfg.captureMicrophone = s.isMicEnabled
+            if s.isMicEnabled {
+                let micUID = s.selectedMicDeviceUID
+                if micUID == "default" {
+                    if let builtIn = AudioCapture.builtInMicUID() {
+                        cfg.microphoneCaptureDeviceID = builtIn
+                        print("[ScreenRecorder] Mic: using built-in device '\(builtIn)'")
+                    } else {
+                        print("[ScreenRecorder] Mic: using system default (no built-in found)")
+                    }
+                } else {
+                    cfg.microphoneCaptureDeviceID = micUID
+                    print("[ScreenRecorder] Mic: using selected device '\(micUID)'")
+                }
+            }
         }
 
         // 3. Create VTCompressionSession (hardware H.264)
@@ -75,16 +100,50 @@ final class ScreenRecorder: NSObject, ObservableObject {
         let output = StreamOutput(encoder: self)
         self.streamOutput = output
 
-        let s = SCStream(filter: filter, configuration: cfg, delegate: output)
-        try s.addStreamOutput(output, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
+        let scStream = SCStream(filter: filter, configuration: cfg, delegate: output)
+        try scStream.addStreamOutput(output, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
         if #available(macOS 13.0, *) {
-            try s.addStreamOutput(output, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
+            try scStream.addStreamOutput(output, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
         }
-        try await s.startCapture()
-        self.stream = s
+        if #available(macOS 15.0, *), s.isMicEnabled {
+            try scStream.addStreamOutput(output, type: .microphone, sampleHandlerQueue: .global(qos: .userInitiated))
+        }
+        try await scStream.startCapture()
+        self.stream = scStream
 
         isRunning = true
         statusMessage = "Recording"
+    }
+
+    /// Updates audio settings on the live SCK stream without restarting video.
+    func updateAudioSettings(micEnabled: Bool, systemAudioEnabled: Bool) async {
+        guard let stream else { return }
+        let cfg = SCStreamConfiguration()
+        if #available(macOS 13.0, *) {
+            cfg.capturesAudio = systemAudioEnabled
+            cfg.sampleRate = 48000
+            cfg.channelCount = 2
+            cfg.excludesCurrentProcessAudio = false
+        }
+        if #available(macOS 15.0, *) {
+            cfg.captureMicrophone = micEnabled
+            if micEnabled {
+                let micUID = AppSettings.shared.selectedMicDeviceUID
+                if micUID == "default" {
+                    if let builtIn = AudioCapture.builtInMicUID() {
+                        cfg.microphoneCaptureDeviceID = builtIn
+                    }
+                } else {
+                    cfg.microphoneCaptureDeviceID = micUID
+                }
+            }
+        }
+        do {
+            try await stream.updateConfiguration(cfg)
+            print("[ScreenRecorder] Updated audio config: mic=\(micEnabled), sys=\(systemAudioEnabled)")
+        } catch {
+            print("[ScreenRecorder] Failed to update audio config: \(error)")
+        }
     }
 
     func stopCapture() async {
@@ -143,24 +202,54 @@ final class ScreenRecorder: NSObject, ObservableObject {
         self.compressionSession = session
     }
 
-    // MARK: - Frame encoding + system audio passthrough
+    // MARK: - Frame encoding + audio passthrough
 
-    // Diagnostic counter for system audio callbacks from SCK
+    // Diagnostic counters for audio callbacks from SCK
     nonisolated(unsafe) private var _sysAudioCallbackCount = 0
+    nonisolated(unsafe) private var _micAudioCallbackCount = 0
 
-    /// Called from SCK's background callback queue. Processes synchronously —
-    /// SCK sample buffers are only valid during the callback.
+    /// Called from SCK's background callback queue for system audio.
     nonisolated func appendSystemAudio(_ sampleBuffer: CMSampleBuffer) {
-        // Read setting directly from UserDefaults (thread-safe) to avoid
-        // MainActor hop that would outlive the SCK buffer's validity.
         let enabled = UserDefaults.standard.object(forKey: "isSystemAudioEnabled") as? Bool ?? true
         guard enabled else { return }
         _sysAudioCallbackCount += 1
-        if _sysAudioCallbackCount <= 3 || _sysAudioCallbackCount % 500 == 0 {
+        if _sysAudioCallbackCount == 1 || _sysAudioCallbackCount == 100 {
+            // Log format details and sample data
+            if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) {
+                let a = asbd.pointee
+                print("[ScreenRecorder] System audio format: \(a.mSampleRate)Hz, \(a.mChannelsPerFrame)ch, bpf=\(a.mBytesPerFrame), bpp=\(a.mBytesPerPacket), flags=\(a.mFormatFlags), fpp=\(a.mFramesPerPacket)")
+            }
+            if let bb = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                let len = CMBlockBufferGetDataLength(bb)
+                print("[ScreenRecorder] System audio block buffer length: \(len)")
+                // Check if data is silence by reading first few float samples
+                var data = [UInt8](repeating: 0, count: min(len, 32))
+                CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: data.count, destination: &data)
+                let floats = data.withUnsafeBytes { $0.bindMemory(to: Float32.self) }
+                let vals = (0..<min(floats.count, 8)).map { String(format: "%.6f", floats[$0]) }
+                print("[ScreenRecorder] System audio first samples (#\(_sysAudioCallbackCount)): [\(vals.joined(separator: ", "))]")
+            }
+        }
+        if _sysAudioCallbackCount <= 5 || _sysAudioCallbackCount % 100 == 0 {
             let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
-            print("[ScreenRecorder] System audio callback #\(_sysAudioCallbackCount): \(numSamples) samples")
+            let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            print("[ScreenRecorder] System audio callback #\(_sysAudioCallbackCount): \(numSamples) samples, PTS=\(pts)s")
         }
         circularBuffer.append(sampleBuffer, track: .audioSystem)
+    }
+
+    /// Called from SCK's background callback queue for microphone audio.
+    nonisolated func appendMicAudio(_ sampleBuffer: CMSampleBuffer) {
+        let enabled = UserDefaults.standard.object(forKey: "isMicEnabled") as? Bool ?? true
+        guard enabled else { return }
+        _micAudioCallbackCount += 1
+        if _micAudioCallbackCount <= 5 || _micAudioCallbackCount % 100 == 0 {
+            let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+            let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            print("[ScreenRecorder] Mic audio callback #\(_micAudioCallbackCount): \(numSamples) samples, PTS=\(pts)s")
+        }
+        circularBuffer.append(sampleBuffer, track: .audioMic)
     }
 
     /// Called from SCK's background callback queue. Encodes synchronously —
@@ -211,6 +300,8 @@ private final class StreamOutput: NSObject, SCStreamOutput, SCStreamDelegate {
             encoder?.encodeFrame(sampleBuffer)
         } else if #available(macOS 13.0, *), type == .audio {
             encoder?.appendSystemAudio(sampleBuffer)
+        } else if #available(macOS 15.0, *), type == .microphone {
+            encoder?.appendMicAudio(sampleBuffer)
         }
     }
 

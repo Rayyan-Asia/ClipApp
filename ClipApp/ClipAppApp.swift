@@ -63,7 +63,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotkeyManager.unregister()
         Task { await screenRecorder.stopCapture() }
-        audioCapture.stopCapture()
     }
 
     // Re-open the dashboard when the Dock icon is clicked (if visible).
@@ -134,13 +133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             .store(in: &cancellables)
 
-        // Audio source toggles or mic device change → restart audio
+        // Audio source toggles or mic device change → update SCK stream config
         Publishers.CombineLatest3(s.$isMicEnabled, s.$isSystemAudioEnabled, s.$selectedMicDeviceUID)
             .dropFirst()
             .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
             .sink { [weak self] mic, sys, _ in
                 guard let self, AppSettings.shared.isRecordingEnabled else { return }
-                self.audioCapture.restart(micEnabled: mic, systemAudioEnabled: sys)
+                Task { await self.screenRecorder.updateAudioSettings(micEnabled: mic, systemAudioEnabled: sys) }
             }
             .store(in: &cancellables)
 
@@ -160,20 +159,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func startRecording() async {
         do {
             let s = AppSettings.shared
-            print("[AppDelegate] Starting screen capture...")
+            print("[AppDelegate] Starting screen capture (mic=\(s.isMicEnabled), sys=\(s.isSystemAudioEnabled))...")
+            // All audio (system + mic) is now captured through SCK — no AVAudioEngine needed.
             try await screenRecorder.startCapture()
-            print("[AppDelegate] Screen capture started. Starting audio capture (mic=\(s.isMicEnabled), sys=\(s.isSystemAudioEnabled))...")
-            audioCapture.startCapture(
-                micEnabled: s.isMicEnabled,
-                systemAudioEnabled: s.isSystemAudioEnabled
-            )
-            print("[AppDelegate] Audio capture started.")
+            print("[AppDelegate] Screen capture started.")
             updateMenuBarIcon(recording: true)
             recordingToggleItem?.title = "Pause Recording"
         } catch {
-            // Reset the toggle so the UI doesn't falsely show "Recording".
-            // Use the UserDefaults setter directly to avoid re-triggering
-            // the Combine subscription that just called us.
             AppSettings.shared.isRecordingEnabled = false
             updateMenuBarIcon(recording: false)
             recordingToggleItem?.title = "Resume Recording"
@@ -183,7 +175,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func stopRecording() async {
         await screenRecorder.stopCapture()
-        audioCapture.stopCapture()
         updateMenuBarIcon(recording: false)
         recordingToggleItem?.title = "Resume Recording"
     }

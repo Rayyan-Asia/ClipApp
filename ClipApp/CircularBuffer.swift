@@ -111,11 +111,139 @@ final class CircularBuffer {
 // MARK: - CMSampleBuffer deep copy helper
 
 private extension CMSampleBuffer {
+    /// True deep copy: duplicates the underlying audio data bytes so the buffer
+    /// remains valid after ScreenCaptureKit reuses its internal ring buffer.
+    /// For video (no CMBlockBuffer — compressed frames own their data), falls
+    /// back to a standard CMSampleBufferCreateCopy.
     func deepCopy() throws -> CMSampleBuffer {
-        var copy: CMSampleBuffer?
-        let status = CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: self, sampleBufferOut: &copy)
-        guard status == noErr, let result = copy else {
-            throw NSError(domain: "CircularBuffer", code: Int(status))
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(self),
+              let formatDesc = CMSampleBufferGetFormatDescription(self) else {
+            // Video or no data — shallow copy is fine (VT creates unique buffers)
+            var copy: CMSampleBuffer?
+            let status = CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: self, sampleBufferOut: &copy)
+            guard status == noErr, let result = copy else {
+                throw NSError(domain: "CircularBuffer", code: Int(status))
+            }
+            return result
+        }
+
+        // Audio: copy raw data bytes into new memory so the buffer survives
+        // after ScreenCaptureKit reuses its internal ring buffer.
+        let length = CMBlockBufferGetDataLength(blockBuffer)
+        guard length > 0 else {
+            var copy: CMSampleBuffer?
+            let status = CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: self, sampleBufferOut: &copy)
+            guard status == noErr, let result = copy else {
+                throw NSError(domain: "CircularBuffer", code: Int(status))
+            }
+            return result
+        }
+
+        let numSamples = CMSampleBufferGetNumSamples(self)
+
+        // Copy raw bytes out of SCK's ring buffer first.
+        let rawData = UnsafeMutablePointer<UInt8>.allocate(capacity: length)
+        var st = CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length, destination: rawData)
+        guard st == noErr else {
+            rawData.deallocate()
+            throw NSError(domain: "CircularBuffer", code: Int(st))
+        }
+
+        // SCK system audio arrives as non-interleaved Float32 stereo
+        // (flags=41 = kAudioFormatFlagIsFloat|kAudioFormatFlagIsNonInterleaved|...,
+        //  mBytesPerFrame=4 per channel, layout: [L0..L(n-1)][R0..R(n-1)]).
+        // AVAssetWriter's AAC encoder expects interleaved PCM, so we must
+        // re-arrange the samples and update the format description accordingly.
+        var finalData: UnsafeMutablePointer<UInt8> = rawData
+        var finalFormatDesc: CMAudioFormatDescription = formatDesc
+        var finalFrameSize = length / max(numSamples, 1)
+
+        if let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) {
+            let asbd = asbdPtr.pointee
+            let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+            let isFloat32       = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && asbd.mBitsPerChannel == 32
+            let isStereo        = asbd.mChannelsPerFrame == 2
+
+            if isNonInterleaved && isFloat32 && isStereo {
+                // Interleave: [L0..L(n-1)][R0..R(n-1)] → [L0 R0 L1 R1 ...]
+                let interleavedData = UnsafeMutablePointer<UInt8>.allocate(capacity: length)
+                let srcF = UnsafeRawPointer(rawData).bindMemory(to: Float32.self, capacity: numSamples * 2)
+                let dstF = UnsafeMutableRawPointer(interleavedData).bindMemory(to: Float32.self, capacity: numSamples * 2)
+                for i in 0..<numSamples {
+                    dstF[i * 2]     = srcF[i]               // Left channel
+                    dstF[i * 2 + 1] = srcF[numSamples + i]  // Right channel
+                }
+                rawData.deallocate()
+                finalData = interleavedData
+
+                // Build interleaved format description
+                var interleavedASBD = asbd
+                interleavedASBD.mFormatFlags &= ~kAudioFormatFlagIsNonInterleaved
+                interleavedASBD.mBytesPerFrame  = asbd.mBytesPerFrame  * asbd.mChannelsPerFrame  // 4 → 8
+                interleavedASBD.mBytesPerPacket = asbd.mBytesPerPacket * asbd.mChannelsPerFrame
+
+                var newFmtDesc: CMAudioFormatDescription?
+                let fmtSt = CMAudioFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault,
+                    asbd: &interleavedASBD,
+                    layoutSize: 0, layout: nil,
+                    magicCookieSize: 0, magicCookie: nil,
+                    extensions: nil,
+                    formatDescriptionOut: &newFmtDesc
+                )
+                guard fmtSt == noErr, let newFmtDesc else {
+                    interleavedData.deallocate()
+                    throw NSError(domain: "CircularBuffer", code: Int(fmtSt))
+                }
+                finalFormatDesc = newFmtDesc
+                finalFrameSize  = Int(interleavedASBD.mBytesPerFrame)  // 8 bytes per interleaved frame
+            }
+        }
+
+        var newBlock: CMBlockBuffer?
+        st = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: finalData, blockLength: length,
+            blockAllocator: kCFAllocatorDefault,  // CF will free `finalData` when block is released
+            customBlockSource: nil,
+            offsetToData: 0, dataLength: length,
+            flags: 0, blockBufferOut: &newBlock
+        )
+        guard st == noErr, let newBlock else {
+            finalData.deallocate()
+            throw NSError(domain: "CircularBuffer", code: Int(st))
+        }
+
+        // Preserve the EXACT timing info array from the original
+        var timingCount: CMItemCount = 0
+        CMSampleBufferGetSampleTimingInfoArray(self, entryCount: 0, arrayToFill: nil, entriesNeededOut: &timingCount)
+        var timingArray = [CMSampleTimingInfo](repeating: .init(), count: max(timingCount, 1))
+        if timingCount > 0 {
+            CMSampleBufferGetSampleTimingInfoArray(self, entryCount: timingCount, arrayToFill: &timingArray, entriesNeededOut: nil)
+        } else {
+            // Fallback: construct timing from the buffer's PTS
+            timingCount = 1
+            timingArray[0] = CMSampleTimingInfo(
+                duration: CMSampleBufferGetDuration(self),
+                presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(self),
+                decodeTimeStamp: .invalid
+            )
+        }
+
+        var frameSize = finalFrameSize
+        var result: CMSampleBuffer?
+        st = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: newBlock, dataReady: true,
+            makeDataReadyCallback: nil, refcon: nil,
+            formatDescription: finalFormatDesc,
+            sampleCount: numSamples,
+            sampleTimingEntryCount: timingCount, sampleTimingArray: &timingArray,
+            sampleSizeEntryCount: 1, sampleSizeArray: &frameSize,
+            sampleBufferOut: &result
+        )
+        guard st == noErr, let result else {
+            throw NSError(domain: "CircularBuffer", code: Int(st))
         }
         return result
     }
