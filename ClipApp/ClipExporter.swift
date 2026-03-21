@@ -39,11 +39,41 @@ final class ClipExporter {
         }
 
         let sessionStart = CMSampleBufferGetPresentationTimeStamp(decodableVideo[0])
-        let trimmedMic = micBuffers.filter {
-            CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), sessionStart) >= 0
-        }
+        let sessionEnd = CMSampleBufferGetPresentationTimeStamp(decodableVideo.last!)
+
+        // System audio is from SCK (same PTS timeline as video) — simple trim.
         let trimmedSys = systemBuffers.filter {
             CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), sessionStart) >= 0
+        }
+
+        // Mic audio uses AVAudioTime.hostTime (mach_absolute_time / NSEC_PER_SEC)
+        // which may be on a different PTS timeline than SCK video. Detect and
+        // normalize if needed.
+        let trimmedMic: [CMSampleBuffer]
+        if let firstMic = micBuffers.first {
+            let micStart = CMSampleBufferGetPresentationTimeStamp(firstMic)
+            let offset = CMTimeSubtract(micStart, sessionStart)
+            let offsetSec = CMTimeGetSeconds(offset)
+
+            if abs(offsetSec) > 1.0 {
+                // PTS timelines differ — remap mic PTS to align with video.
+                print("[ClipExporter] Mic PTS offset from video: \(offsetSec)s — remapping mic timestamps")
+                trimmedMic = micBuffers.compactMap { buf -> CMSampleBuffer? in
+                    let origPTS = CMSampleBufferGetPresentationTimeStamp(buf)
+                    let newPTS = CMTimeSubtract(origPTS, offset)
+                    // Only keep mic within video time range
+                    guard CMTimeCompare(newPTS, sessionStart) >= 0,
+                          CMTimeCompare(newPTS, sessionEnd) <= 0 else { return nil }
+                    return Self.retimed(buf, newPTS: newPTS)
+                }
+            } else {
+                // Same timeline — simple trim
+                trimmedMic = micBuffers.filter {
+                    CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), sessionStart) >= 0
+                }
+            }
+        } else {
+            trimmedMic = []
         }
 
         print("[ClipExporter] Writing \(decodableVideo.count) video, \(trimmedMic.count) mic, \(trimmedSys.count) sys")
@@ -239,6 +269,28 @@ final class ClipExporter {
         let input = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
         return input
+    }
+
+    // MARK: - PTS remapping
+
+    /// Creates a copy of the sample buffer with a new presentation timestamp.
+    private static func retimed(_ buffer: CMSampleBuffer, newPTS: CMTime) -> CMSampleBuffer? {
+        var timing = CMSampleTimingInfo(
+            duration: CMSampleBufferGetDuration(buffer),
+            presentationTimeStamp: newPTS,
+            decodeTimeStamp: .invalid
+        )
+        var count: CMItemCount = 0
+        CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
+        var out: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: buffer,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleBufferOut: &out
+        )
+        return status == noErr ? out : nil
     }
 
     // MARK: - Errors

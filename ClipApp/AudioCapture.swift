@@ -35,11 +35,27 @@ final class AudioCapture: NSObject, ObservableObject {
     func startCapture(micEnabled: Bool = true, systemAudioEnabled: Bool = true) {
         guard !isRunning else { return }
         if micEnabled {
-            do {
-                try startMicCapture()
-            } catch {
-                // Mic permission likely denied; continue without it.
-                print("[AudioCapture] Mic unavailable: \(error)")
+            // Check microphone permission first
+            let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            print("[AudioCapture] Mic authorization status: \(authStatus.rawValue) (0=notDetermined, 1=restricted, 2=denied, 3=authorized)")
+
+            switch authStatus {
+            case .notDetermined:
+                // Request permission — mic won't work this session, but will next time.
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    print("[AudioCapture] Mic permission \(granted ? "granted" : "denied") — restart recording to use mic.")
+                }
+                print("[AudioCapture] Mic permission not yet determined — skipping mic this session.")
+            case .denied, .restricted:
+                print("[AudioCapture] Mic permission denied/restricted. Grant in System Settings > Privacy > Microphone.")
+            case .authorized:
+                do {
+                    try startMicCapture()
+                } catch {
+                    print("[AudioCapture] Mic unavailable: \(error)")
+                }
+            @unknown default:
+                break
             }
         }
         // systemAudioEnabled is respected by ScreenRecorder's SCK audio path.
@@ -138,10 +154,11 @@ final class AudioCapture: NSObject, ObservableObject {
 
         // Set the selected input device on the AudioUnit if non-default.
         let selectedUID = AppSettings.shared.selectedMicDeviceUID
+        print("[AudioCapture] Selected mic device UID: '\(selectedUID)'")
         if selectedUID != "default",
            let deviceID = Self.audioDeviceID(forUID: selectedUID) {
             var devID = deviceID
-            AudioUnitSetProperty(
+            let setStatus = AudioUnitSetProperty(
                 input.audioUnit!,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
@@ -149,6 +166,9 @@ final class AudioCapture: NSObject, ObservableObject {
                 &devID,
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
+            if setStatus != noErr {
+                print("[AudioCapture] WARNING: AudioUnitSetProperty failed with status \(setStatus)")
+            }
         }
 
         // Use the engine's own negotiated format — NOT a separate CoreAudio query.
@@ -180,13 +200,24 @@ final class AudioCapture: NSObject, ObservableObject {
         }
 
         let buf = circularBuffer
+        nonisolated(unsafe) var micTapCount = 0
+        nonisolated(unsafe) var micConvertFailCount = 0
 
         // Install tap using the engine's own format — guaranteed to match.
         input.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { [weak self] pcmBuffer, time in
             guard let self else { return }
+            micTapCount += 1
+            if micTapCount <= 3 || micTapCount % 500 == 0 {
+                print("[AudioCapture] Mic tap callback #\(micTapCount): \(pcmBuffer.frameLength) frames")
+            }
             let converted = self.convert(pcmBuffer, using: self.micConverter, to: outputFormat) ?? pcmBuffer
             if let sb = converted.asCMSampleBuffer(presentationTime: time.toCMTime()) {
                 buf.append(sb, track: .audioMic)
+            } else {
+                micConvertFailCount += 1
+                if micConvertFailCount <= 5 {
+                    print("[AudioCapture] WARNING: asCMSampleBuffer returned nil (fail #\(micConvertFailCount))")
+                }
             }
         }
         micTapInstalled = true

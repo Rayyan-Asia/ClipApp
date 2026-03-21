@@ -16,8 +16,9 @@ final class ScreenRecorder: NSObject, ObservableObject {
     @Published private(set) var statusMessage = "Idle"
 
     // MARK: - Dependencies
-
-    private let circularBuffer: CircularBuffer
+    // nonisolated(unsafe): CircularBuffer is thread-safe (NSLock internally).
+    // Accessed from SCK's background callback queue — no MainActor hop needed.
+    nonisolated(unsafe) private let circularBuffer: CircularBuffer
 
     // MARK: - SCK objects
 
@@ -25,8 +26,9 @@ final class ScreenRecorder: NSObject, ObservableObject {
     private var streamOutput: StreamOutput?
 
     // MARK: - VideoToolbox
-
-    private var compressionSession: VTCompressionSession?
+    // nonisolated(unsafe): Only mutated on MainActor (setup/teardown), but read
+    // from SCK callback thread. VTCompressionSessionEncodeFrame is thread-safe.
+    nonisolated(unsafe) private var compressionSession: VTCompressionSession?
 
     // MARK: - Config
 
@@ -143,33 +145,43 @@ final class ScreenRecorder: NSObject, ObservableObject {
 
     // MARK: - Frame encoding + system audio passthrough
 
+    // Diagnostic counter for system audio callbacks from SCK
+    nonisolated(unsafe) private var _sysAudioCallbackCount = 0
+
+    /// Called from SCK's background callback queue. Processes synchronously —
+    /// SCK sample buffers are only valid during the callback.
     nonisolated func appendSystemAudio(_ sampleBuffer: CMSampleBuffer) {
-        Task { @MainActor in
-            guard AppSettings.shared.isSystemAudioEnabled else { return }
-            circularBuffer.append(sampleBuffer, track: .audioSystem)
+        // Read setting directly from UserDefaults (thread-safe) to avoid
+        // MainActor hop that would outlive the SCK buffer's validity.
+        let enabled = UserDefaults.standard.object(forKey: "isSystemAudioEnabled") as? Bool ?? true
+        guard enabled else { return }
+        _sysAudioCallbackCount += 1
+        if _sysAudioCallbackCount <= 3 || _sysAudioCallbackCount % 500 == 0 {
+            let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+            print("[ScreenRecorder] System audio callback #\(_sysAudioCallbackCount): \(numSamples) samples")
         }
+        circularBuffer.append(sampleBuffer, track: .audioSystem)
     }
 
+    /// Called from SCK's background callback queue. Encodes synchronously —
+    /// VTCompressionSessionEncodeFrame is documented as thread-safe.
     nonisolated func encodeFrame(_ sampleBuffer: CMSampleBuffer) {
+        guard let session = self.compressionSession else { return }
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let duration = CMSampleBufferGetDuration(sampleBuffer)
 
-        Task { @MainActor in
-            guard let session = self.compressionSession else { return }
-            let buf = self.circularBuffer
-
-            VTCompressionSessionEncodeFrame(
-                session,
-                imageBuffer: imageBuffer,
-                presentationTimeStamp: pts,
-                duration: duration,
-                frameProperties: nil,
-                infoFlagsOut: nil
-            ) { status, _, encoded in
-                guard status == noErr, let encoded else { return }
-                buf.append(encoded, track: .video)
-            }
+        let buf = self.circularBuffer
+        VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: imageBuffer,
+            presentationTimeStamp: pts,
+            duration: duration,
+            frameProperties: nil,
+            infoFlagsOut: nil
+        ) { status, _, encoded in
+            guard status == noErr, let encoded else { return }
+            buf.append(encoded, track: .video)
         }
     }
 

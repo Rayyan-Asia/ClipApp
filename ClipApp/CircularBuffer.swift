@@ -7,7 +7,7 @@ final class CircularBuffer {
 
     // MARK: - Types
 
-    enum Track {
+    enum Track: Hashable {
         case video
         case audioMic
         case audioSystem
@@ -38,15 +38,37 @@ final class CircularBuffer {
 
     // MARK: - Public API
 
+    // Diagnostic counters (not behind lock — only approximate)
+    private var _copyFailCount = 0
+    private var _firstPTS: [Track: Bool] = [:]
+
     /// Append a new sample buffer. Automatically evicts samples older than `windowDuration`.
     func append(_ sampleBuffer: CMSampleBuffer, track: Track) {
-        guard let copyBuffer = try? sampleBuffer.deepCopy() else { return }
+        let copyBuffer: CMSampleBuffer
+        do {
+            copyBuffer = try sampleBuffer.deepCopy()
+        } catch {
+            _copyFailCount += 1
+            if _copyFailCount <= 10 || _copyFailCount % 100 == 0 {
+                print("[CircularBuffer] deepCopy failed for \(track) (total fails: \(_copyFailCount)): \(error)")
+            }
+            return
+        }
         let pts = CMSampleBufferGetPresentationTimeStamp(copyBuffer)
         let entry = Entry(buffer: copyBuffer, track: track, pts: pts)
 
+        // Log the first PTS for each track to detect timeline mismatches.
+        if _firstPTS[track] == nil {
+            _firstPTS[track] = true
+            print("[CircularBuffer] First PTS for \(track): \(CMTimeGetSeconds(pts))s")
+        }
+
         lock.lock()
         entries.append(entry)
-        evictOldEntries(relativeTo: pts)
+        // Evict only entries from the SAME track to avoid cross-timeline conflicts.
+        // Different sources (SCK video/audio vs AVAudioEngine mic) may use different
+        // PTS epochs (e.g., SCK uses session-relative time while mic uses host time).
+        evictOldEntries(relativeTo: pts, track: track)
         lock.unlock()
     }
 
@@ -80,9 +102,9 @@ final class CircularBuffer {
 
     // MARK: - Private
 
-    private func evictOldEntries(relativeTo latestPTS: CMTime) {
+    private func evictOldEntries(relativeTo latestPTS: CMTime, track: Track) {
         let cutoff = CMTimeSubtract(latestPTS, CMTimeMakeWithSeconds(_windowDuration, preferredTimescale: 600))
-        entries.removeAll { CMTimeCompare($0.pts, cutoff) < 0 }
+        entries.removeAll { $0.track == track && CMTimeCompare($0.pts, cutoff) < 0 }
     }
 }
 
