@@ -42,6 +42,12 @@ final class CircularBuffer {
     private var _copyFailCount = 0
     private var _firstPTS: [Track: Bool] = [:]
 
+    /// Discards all buffered samples across all tracks.
+    func clear() {
+        lock.withLock { entries.removeAll() }
+        _firstPTS = [:]
+    }
+
     /// Append a new sample buffer. Automatically evicts samples older than `windowDuration`.
     func append(_ sampleBuffer: CMSampleBuffer, track: Track) {
         let copyBuffer: CMSampleBuffer

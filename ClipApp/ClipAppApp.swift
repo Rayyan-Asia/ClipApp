@@ -175,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func stopRecording() async {
         await screenRecorder.stopCapture()
+        circularBuffer.clear()
         updateMenuBarIcon(recording: false)
         recordingToggleItem?.title = "Resume Recording"
     }
