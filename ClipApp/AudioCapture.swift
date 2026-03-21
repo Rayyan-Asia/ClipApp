@@ -1,12 +1,10 @@
 import Foundation
 import AVFoundation
-import CoreAudio
-import AudioToolbox
 import CoreMedia
+import CoreAudio
 
-/// Captures microphone audio via AVAudioEngine and system (loopback) audio via
-/// a CoreAudio process tap. Both streams are pushed into the shared CircularBuffer
-/// as AAC-encoded CMSampleBuffers (encoded lazily by the exporter, stored as PCM here).
+/// Captures microphone audio via AVAudioEngine.
+/// System audio is now captured directly by ScreenRecorder via SCK (macOS 13+).
 @MainActor
 final class AudioCapture: NSObject, ObservableObject {
 
@@ -20,13 +18,9 @@ final class AudioCapture: NSObject, ObservableObject {
 
     // MARK: - Mic (AVAudioEngine)
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private var micConverter: AVAudioConverter?
-
-    // MARK: - System audio (CoreAudio tap)
-
-    private var tapAggregateDeviceID: AudioDeviceID = kAudioObjectUnknown
-    private var tapProcID: AudioDeviceIOProcID?
+    private var micTapInstalled = false
 
     // MARK: - Init
 
@@ -37,63 +31,197 @@ final class AudioCapture: NSObject, ObservableObject {
 
     // MARK: - Public API
 
-    /// Start audio capture. Pass the current user settings for which sources to enable.
-    func startCapture(micEnabled: Bool = true, systemAudioEnabled: Bool = true) throws {
+    /// Start audio capture. Mic failure is non-fatal — recording continues without mic audio.
+    func startCapture(micEnabled: Bool = true, systemAudioEnabled: Bool = true) {
         guard !isRunning else { return }
         if micEnabled {
-            try startMicCapture()
+            do {
+                try startMicCapture()
+            } catch {
+                // Mic permission likely denied; continue without it.
+                print("[AudioCapture] Mic unavailable: \(error)")
+            }
         }
-        if systemAudioEnabled {
-            // System audio tap — best-effort; fails gracefully if permission denied
-            try? startSystemAudioTap()
-        }
+        // systemAudioEnabled is respected by ScreenRecorder's SCK audio path.
         isRunning = true
     }
 
     func stopCapture() {
         guard isRunning else { return }
+        if micTapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            micTapInstalled = false
+        }
         engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        stopSystemAudioTap()
         isRunning = false
     }
 
     /// Stop then restart with new source configuration. Does not clear the circular buffer.
-    func restart(micEnabled: Bool, systemAudioEnabled: Bool) throws {
+    func restart(micEnabled: Bool, systemAudioEnabled: Bool) {
         stopCapture()
-        try startCapture(micEnabled: micEnabled, systemAudioEnabled: systemAudioEnabled)
+        // Recreate the engine so the new input device takes effect.
+        engine = AVAudioEngine()
+        startCapture(micEnabled: micEnabled, systemAudioEnabled: systemAudioEnabled)
+    }
+
+    // MARK: - Device enumeration
+
+    /// Returns all available audio input devices (microphones).
+    static func availableInputDevices() -> [(uid: String, name: String)] {
+        var propAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject),
+                                             &propAddress, 0, nil, &dataSize) == noErr else { return [] }
+
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
+                                         &propAddress, 0, nil, &dataSize, &deviceIDs) == noErr else { return [] }
+
+        var results: [(uid: String, name: String)] = []
+        for id in deviceIDs {
+            // Check if device has input channels
+            var inputScope = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var bufListSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &inputScope, 0, nil, &bufListSize) == noErr,
+                  bufListSize > 0 else { continue }
+
+            let bufListPtr = UnsafeMutablePointer<AudioBufferList>.allocate(capacity: 1)
+            defer { bufListPtr.deallocate() }
+            guard AudioObjectGetPropertyData(id, &inputScope, 0, nil, &bufListSize, bufListPtr) == noErr else { continue }
+            let inputChannels = (0..<Int(bufListPtr.pointee.mNumberBuffers)).reduce(0) { total, i in
+                total + Int(UnsafeMutableAudioBufferListPointer(bufListPtr)[i].mNumberChannels)
+            }
+            guard inputChannels > 0 else { continue }
+
+            // Get UID
+            var uidProp = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var uid: CFString = "" as CFString
+            var uidSize = UInt32(MemoryLayout<CFString>.size)
+            guard AudioObjectGetPropertyData(id, &uidProp, 0, nil, &uidSize, &uid) == noErr else { continue }
+
+            // Get name
+            var nameProp = AudioObjectPropertyAddress(
+                mSelector: kAudioObjectPropertyName,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var name: CFString = "" as CFString
+            var nameSize = UInt32(MemoryLayout<CFString>.size)
+            guard AudioObjectGetPropertyData(id, &nameProp, 0, nil, &nameSize, &name) == noErr else { continue }
+
+            results.append((uid: uid as String, name: name as String))
+        }
+        return results
     }
 
     // MARK: - Microphone via AVAudioEngine
 
     private func startMicCapture() throws {
-        let input = engine.inputNode
-        let inputFormat = input.outputFormat(forBus: 0)
+        // Always start with a fresh engine so cached formats from a previous
+        // device don't cause a mismatch.
+        engine = AVAudioEngine()
 
-        // Target: 44100 Hz, stereo, float32
+        let input = engine.inputNode
+
+        // Set the selected input device on the AudioUnit if non-default.
+        let selectedUID = AppSettings.shared.selectedMicDeviceUID
+        if selectedUID != "default",
+           let deviceID = Self.audioDeviceID(forUID: selectedUID) {
+            var devID = deviceID
+            AudioUnitSetProperty(
+                input.audioUnit!,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &devID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+        }
+
+        // Use the engine's own negotiated format — NOT a separate CoreAudio query.
+        // AVAudioEngine may negotiate a different sample rate (e.g. 48000) than what
+        // CoreAudio reports as the device's nominal rate (e.g. 44100). The tap format
+        // MUST match what the engine's input node actually outputs.
+        let hwFormat = input.outputFormat(forBus: 0)
+
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            throw NSError(domain: "AudioCapture", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "Input node has invalid format"])
+        }
+
+        print("[AudioCapture] Engine negotiated format: \(hwFormat)")
+
+        // Target: same sample rate as engine, stereo, float32
         let outputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: 44100,
+            sampleRate: hwFormat.sampleRate,
             channels: 2,
             interleaved: false
         )!
 
-        if inputFormat != outputFormat {
-            micConverter = AVAudioConverter(from: inputFormat, to: outputFormat)
+        // Create converter if channel count or format differs.
+        if hwFormat != outputFormat {
+            micConverter = AVAudioConverter(from: hwFormat, to: outputFormat)
+        } else {
+            micConverter = nil
         }
 
         let buf = circularBuffer
 
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] pcmBuffer, time in
+        // Install tap using the engine's own format — guaranteed to match.
+        input.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { [weak self] pcmBuffer, time in
             guard let self else { return }
             let converted = self.convert(pcmBuffer, using: self.micConverter, to: outputFormat) ?? pcmBuffer
             if let sb = converted.asCMSampleBuffer(presentationTime: time.toCMTime()) {
                 buf.append(sb, track: .audioMic)
             }
         }
+        micTapInstalled = true
 
         engine.prepare()
         try engine.start()
+    }
+
+    /// Resolves a device UID string to an AudioDeviceID by scanning all devices.
+    private static func audioDeviceID(forUID uid: String) -> AudioDeviceID? {
+        var propAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject),
+                                             &propAddress, 0, nil, &dataSize) == noErr else { return nil }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
+                                         &propAddress, 0, nil, &dataSize, &deviceIDs) == noErr else { return nil }
+
+        for id in deviceIDs {
+            var uidProp = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cfUID: CFString = "" as CFString
+            var uidSize = UInt32(MemoryLayout<CFString>.size)
+            guard AudioObjectGetPropertyData(id, &uidProp, 0, nil, &uidSize, &cfUID) == noErr else { continue }
+            if (cfUID as String) == uid { return id }
+        }
+        return nil
     }
 
     private func convert(_ buffer: AVAudioPCMBuffer,
@@ -115,100 +243,6 @@ final class AudioCapture: NSObject, ObservableObject {
             return buffer
         }
         return error == nil ? out : nil
-    }
-
-    // MARK: - System audio via CoreAudio process tap
-
-    private func startSystemAudioTap() throws {
-        // Use the default output device as the tap source.
-        var defaultOutput = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &defaultOutput) == noErr,
-              defaultOutput != kAudioObjectUnknown else { return }
-
-        // Install an IOProc on the output device to capture its rendered audio.
-        let buf = circularBuffer
-        let status = AudioDeviceCreateIOProcIDWithBlock(&tapProcID, defaultOutput, nil) { inNow, inInputData, inInputTime, outOutputData, inOutputTime in
-            // We tap input to the output device — this gives us system audio going to speakers.
-            guard let inputData = inInputData, inputData.pointee.mNumberBuffers > 0 else { return }
-            let abl = inputData.pointee
-            let buffer = abl.mBuffers
-            let byteCount = Int(buffer.mDataByteSize)
-            guard byteCount > 0, let data = buffer.mData else { return }
-
-            // Build a simple CMSampleBuffer from the raw PCM bytes.
-            let numChannels = Int(buffer.mNumberChannels)
-            let sampleRate = 44100.0
-            let bytesPerSample = 4  // Float32
-            let frameCount = byteCount / (numChannels * bytesPerSample)
-            guard frameCount > 0 else { return }
-
-            var asbd = AudioStreamBasicDescription(
-                mSampleRate: sampleRate,
-                mFormatID: kAudioFormatLinearPCM,
-                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-                mBytesPerPacket: UInt32(numChannels * bytesPerSample),
-                mFramesPerPacket: 1,
-                mBytesPerFrame: UInt32(numChannels * bytesPerSample),
-                mChannelsPerFrame: UInt32(numChannels),
-                mBitsPerChannel: 32,
-                mReserved: 0
-            )
-            var formatDesc: CMAudioFormatDescription?
-            guard CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd,
-                                                 layoutSize: 0, layout: nil,
-                                                 magicCookieSize: 0, magicCookie: nil,
-                                                 extensions: nil, formatDescriptionOut: &formatDesc) == noErr,
-                  let formatDesc else { return }
-
-            let pts = CMTimeMakeWithSeconds(inNow.pointee.mSampleTime / sampleRate,
-                                           preferredTimescale: 44100)
-            var timing = CMSampleTimingInfo(duration: CMTimeMake(value: Int64(frameCount), timescale: 44100),
-                                            presentationTimeStamp: pts,
-                                            decodeTimeStamp: .invalid)
-            var sb: CMSampleBuffer?
-            var frames = frameCount
-            CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false,
-                                 makeDataReadyCallback: nil, refcon: nil,
-                                 formatDescription: formatDesc, sampleCount: frames,
-                                 sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-                                 sampleSizeEntryCount: 0, sampleSizeArray: nil,
-                                 sampleBufferOut: &sb)
-
-            guard let sb else { return }
-
-            // Copy raw PCM bytes into a CMBlockBuffer attached to sb.
-            var blockBuffer: CMBlockBuffer?
-            CMBlockBufferCreateWithMemoryBlock(
-                allocator: nil, memoryBlock: nil, blockLength: byteCount,
-                blockAllocator: nil, customBlockSource: nil,
-                offsetToData: 0, dataLength: byteCount, flags: 0, blockBufferOut: &blockBuffer
-            )
-            guard let blockBuffer else { return }
-            CMBlockBufferReplaceDataBytes(with: data, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: byteCount)
-            CMSampleBufferSetDataBuffer(sb, newValue: blockBuffer)
-            CMSampleBufferSetDataReady(sb)
-
-            buf.append(sb, track: .audioSystem)
-        }
-
-        guard status == noErr else { return }
-        tapAggregateDeviceID = defaultOutput
-        AudioDeviceStart(defaultOutput, tapProcID)
-    }
-
-    private func stopSystemAudioTap() {
-        guard tapAggregateDeviceID != kAudioObjectUnknown,
-              let procID = tapProcID else { return }
-        AudioDeviceStop(tapAggregateDeviceID, procID)
-        AudioDeviceDestroyIOProcID(tapAggregateDeviceID, procID)
-        tapProcID = nil
-        tapAggregateDeviceID = kAudioObjectUnknown
     }
 }
 
@@ -240,12 +274,6 @@ private extension AVAudioPCMBuffer {
                                              extensions: nil, formatDescriptionOut: &fmtDesc) == noErr,
               let fmtDesc else { return nil }
 
-        var timing = CMSampleTimingInfo(
-            duration: CMTimeMake(value: 1, timescale: Int32(sampleRate)),
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
-
         var sb: CMSampleBuffer?
         let status = CMAudioSampleBufferCreateWithPacketDescriptions(
             allocator: nil,
@@ -261,7 +289,6 @@ private extension AVAudioPCMBuffer {
         )
         guard status == noErr, let sb else { return nil }
 
-        // Copy PCM data into a block buffer
         let totalBytes = frameCount * numChannels * bytesPerSample
         var blockBuf: CMBlockBuffer?
         CMBlockBufferCreateWithMemoryBlock(
@@ -272,7 +299,6 @@ private extension AVAudioPCMBuffer {
         )
         guard let blockBuf else { return nil }
 
-        // Non-interleaved: write each channel plane sequentially
         var offset = 0
         if let channelData = floatChannelData {
             for ch in 0..<numChannels {
@@ -298,6 +324,6 @@ private extension AVAudioTime {
             let seconds = Double(hostTime) / Double(NSEC_PER_SEC)
             return CMTimeMakeWithSeconds(seconds, preferredTimescale: 44100)
         }
-        return CMTimeMakeWithSeconds(sampleTime / sampleRate, preferredTimescale: 44100)
+        return CMTimeMakeWithSeconds(Double(sampleTime) / sampleRate, preferredTimescale: 44100)
     }
 }

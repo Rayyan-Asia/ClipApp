@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Carbon
 
 // MARK: - Root preferences window
 
@@ -57,27 +58,29 @@ private struct RecordingSettingsTab: View {
             }
 
             Section("Save location") {
-                HStack {
-                    Image(systemName: "folder")
-                        .foregroundStyle(.secondary)
-                    Text(settings.outputDirectory.abbreviatingWithTilde)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Image(systemName: "folder")
+                            .foregroundStyle(.secondary)
+                        Text(settings.outputDirectory.abbreviatingWithTilde)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Button("Choose…") { chooseDirectory() }
-                }
+                        Button("Choose…") { chooseDirectory() }
+                    }
 
-                Button("Reset to default") {
-                    settings.outputDirectory = AppSettings.defaultOutputDirectory
+                    Button("Reset to default") {
+                        settings.outputDirectory = AppSettings.defaultOutputDirectory
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .font(.callout)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.accentColor)
-                .font(.callout)
             }
         }
-        .formStyle(.grouped)
+        .groupedFormStyle()
     }
 
     private func chooseDirectory() {
@@ -121,7 +124,7 @@ private struct AudioSettingsTab: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .groupedFormStyle()
     }
 }
 
@@ -133,26 +136,28 @@ private struct HotkeySettingsTab: View {
     var body: some View {
         Form {
             Section("Save clip shortcut") {
-                HStack {
-                    Text("Shortcut")
-                    Spacer()
-                    HotkeyRecorderView(
-                        keyCode: $settings.hotkeyKeyCode,
-                        modifiers: $settings.hotkeyModifiers
-                    )
-                    .frame(width: 160, height: 28)
-                }
-                .help("Click the field, then press the key combination you want to use.")
-
-                HStack {
-                    Spacer()
-                    Button("Reset to default (⌘⇧S)") {
-                        settings.hotkeyKeyCode   = 1               // kVK_ANSI_S
-                        settings.hotkeyModifiers = UInt32(cmdKey | shiftKey)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Shortcut")
+                        Spacer()
+                        HotkeyRecorderView(
+                            keyCode: $settings.hotkeyKeyCode,
+                            modifiers: $settings.hotkeyModifiers
+                        )
+                        .frame(width: 160, height: 28)
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.accentColor)
-                    .font(.callout)
+                    .help("Click the field, then press the key combination you want to use.")
+
+                    HStack {
+                        Spacer()
+                        Button("Reset to default (⌘⇧S)") {
+                            settings.hotkeyKeyCode   = 1               // kVK_ANSI_S
+                            settings.hotkeyModifiers = UInt32(cmdKey | shiftKey)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                        .font(.callout)
+                    }
                 }
             }
 
@@ -166,21 +171,24 @@ private struct HotkeySettingsTab: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .groupedFormStyle()
     }
 }
 
-// MARK: - URL helper
+// MARK: - Compatibility helpers
 
-private extension URL {
-    /// Replaces the home-directory prefix with ~ for display.
-    var abbreviatingWithTilde: String {
-        path.replacingOccurrences(
-            of: FileManager.default.homeDirectoryForCurrentUser.path,
-            with: "~"
-        )
+private extension View {
+    /// Applies `.formStyle(.grouped)` on macOS 13+; no-op on 12.
+    @ViewBuilder func groupedFormStyle() -> some View {
+        if #available(macOS 13.0, *) {
+            self.formStyle(.grouped)
+        } else {
+            self
+        }
     }
 }
+
+// abbreviatingWithTilde is defined in DashboardView.swift as an internal extension.
 
 // MARK: - Preview
 

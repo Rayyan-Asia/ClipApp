@@ -16,6 +16,7 @@
 		AA000007 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100009 /* AppSettings.swift */; };
 		AA000008 /* HotkeyRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100010 /* HotkeyRecorderView.swift */; };
 		AA000009 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100011 /* SettingsView.swift */; };
+		AA000010 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100012 /* DashboardView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +31,7 @@
 		AA100009 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
 		AA100010 /* HotkeyRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyRecorderView.swift; sourceTree = "<group>"; };
 		AA100011 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		AA100012 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		AA200001 /* ClipApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -44,6 +46,14 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		AA400000 = {
+			isa = PBXGroup;
+			children = (
+				AA400001 /* ClipApp */,
+				AA400002 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
 		AA400001 /* ClipApp */ = {
 			isa = PBXGroup;
 			children = (
@@ -56,6 +66,7 @@
 				AA100009 /* AppSettings.swift */,
 				AA100010 /* HotkeyRecorderView.swift */,
 				AA100011 /* SettingsView.swift */,
+				AA100012 /* DashboardView.swift */,
 				AA100007 /* Info.plist */,
 				AA100008 /* ClipApp.entitlements */,
 			);
@@ -68,14 +79,6 @@
 				AA200001 /* ClipApp.app */,
 			);
 			name = Products;
-			sourceTree = "<group>";
-		};
-		AA400000 /* root */ = {
-			isa = PBXGroup;
-			children = (
-				AA400001 /* ClipApp */,
-				AA400002 /* Products */,
-			);
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -155,6 +158,7 @@
 				AA000007 /* AppSettings.swift in Sources */,
 				AA000008 /* HotkeyRecorderView.swift in Sources */,
 				AA000009 /* SettingsView.swift in Sources */,
+				AA000010 /* DashboardView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -278,7 +282,7 @@
 			};
 			name = Release;
 		};
-		AA900003 /* Debug - Target */ = {
+		AA900003 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
@@ -287,6 +291,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 3A3A63TP9Z;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ClipApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -302,7 +307,7 @@
 			};
 			name = Debug;
 		};
-		AA900004 /* Release - Target */ = {
+		AA900004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
@@ -311,6 +316,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 3A3A63TP9Z;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ClipApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -341,14 +347,13 @@
 		AA600002 /* Build configuration list for PBXNativeTarget "ClipApp" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				AA900003 /* Debug - Target */,
-				AA900004 /* Release - Target */,
+				AA900003 /* Debug */,
+				AA900004 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
-
 	};
 	rootObject = AA800001 /* Project object */;
 }

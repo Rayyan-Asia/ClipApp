@@ -10,17 +10,16 @@ struct ClipAppApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     var body: some Scene {
-        // Preferences window — opens via Cmd+, or via the menu item below
-        Settings {
-            SettingsView()
-        }
+        // No visible scene — the dashboard window is managed by AppDelegate.
+        // A Settings scene is not needed; all config lives in the dashboard.
+        Settings { EmptyView() }
     }
 }
 
 // MARK: - AppDelegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Core pipeline
     private let circularBuffer = CircularBuffer(windowDuration: AppSettings.shared.windowDuration)
@@ -34,6 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var saveMenuItem: NSMenuItem?
     private var recordingToggleItem: NSMenuItem?
 
+    // Dashboard window
+    private var dashboardWindow: NSWindow?
+
     // State
     private var isSaving = false
     private var cancellables = Set<AnyCancellable>()
@@ -41,25 +43,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-
         screenRecorder = ScreenRecorder(circularBuffer: circularBuffer)
         audioCapture   = AudioCapture(circularBuffer: circularBuffer)
         clipExporter   = ClipExporter(circularBuffer: circularBuffer)
+
+        // Always start idle — the user must press Start in the dashboard.
+        // This must happen before observeSettings() so the Combine subscription
+        // doesn't see it as a "change" and try to stop a non-existent capture.
+        AppSettings.shared.isRecordingEnabled = false
 
         setupStatusItem()
         setupHotkey()
         observeSettings()
 
-        if AppSettings.shared.isRecordingEnabled {
-            Task { await startRecording() }
-        }
+        // Show the dashboard so the user can configure and start recording.
+        showDashboard()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         hotkeyManager.unregister()
         Task { await screenRecorder.stopCapture() }
         audioCapture.stopCapture()
+    }
+
+    // Re-open the dashboard when the Dock icon is clicked (if visible).
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showDashboard()
+        return true
+    }
+
+    // MARK: - Dashboard window
+
+    @objc func showDashboard() {
+        if let w = dashboardWindow {
+            // Already exists — just bring it forward
+            NSApp.setActivationPolicy(.regular)
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let hosting = NSHostingController(rootView: DashboardView())
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "ClipApp"
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.setContentSize(NSSize(width: 440, height: 520))
+        window.center()
+        window.delegate = self
+
+        dashboardWindow = window
+
+        NSApp.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // NSWindowDelegate — when the dashboard closes, hide from Dock.
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === dashboardWindow else { return }
+        dashboardWindow = nil
+        NSApp.setActivationPolicy(.accessory)
     }
 
     // MARK: - Settings observation (Combine)
@@ -91,13 +134,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // Audio source toggles → restart audio with new flags
-        Publishers.CombineLatest(s.$isMicEnabled, s.$isSystemAudioEnabled)
+        // Audio source toggles or mic device change → restart audio
+        Publishers.CombineLatest3(s.$isMicEnabled, s.$isSystemAudioEnabled, s.$selectedMicDeviceUID)
             .dropFirst()
             .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
-            .sink { [weak self] mic, sys in
+            .sink { [weak self] mic, sys, _ in
                 guard let self, AppSettings.shared.isRecordingEnabled else { return }
-                try? self.audioCapture.restart(micEnabled: mic, systemAudioEnabled: sys)
+                self.audioCapture.restart(micEnabled: mic, systemAudioEnabled: sys)
             }
             .store(in: &cancellables)
 
@@ -117,16 +160,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startRecording() async {
         do {
             let s = AppSettings.shared
+            print("[AppDelegate] Starting screen capture...")
             try await screenRecorder.startCapture()
-            try audioCapture.startCapture(
+            print("[AppDelegate] Screen capture started. Starting audio capture (mic=\(s.isMicEnabled), sys=\(s.isSystemAudioEnabled))...")
+            audioCapture.startCapture(
                 micEnabled: s.isMicEnabled,
                 systemAudioEnabled: s.isSystemAudioEnabled
             )
+            print("[AppDelegate] Audio capture started.")
             updateMenuBarIcon(recording: true)
             recordingToggleItem?.title = "Pause Recording"
         } catch {
-            showErrorAlert("Failed to start recording: \(error.localizedDescription)")
+            // Reset the toggle so the UI doesn't falsely show "Recording".
+            // Use the UserDefaults setter directly to avoid re-triggering
+            // the Combine subscription that just called us.
+            AppSettings.shared.isRecordingEnabled = false
             updateMenuBarIcon(recording: false)
+            recordingToggleItem?.title = "Resume Recording"
+            showErrorAlert("Failed to start recording: \(error.localizedDescription)")
         }
     }
 
@@ -140,19 +191,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Save clip
 
     @objc private func saveClipNow() {
-        guard !isSaving else { return }
+        guard !isSaving else {
+            print("[AppDelegate] Save already in progress, ignoring.")
+            return
+        }
         isSaving = true
         updateMenuBarIcon(saving: true)
 
         Task {
+            // Guarantee isSaving is always reset, even if exportClip() hangs/crashes.
+            defer {
+                isSaving = false
+                updateMenuBarIcon(recording: AppSettings.shared.isRecordingEnabled)
+            }
             do {
                 let url = try await clipExporter.exportClip()
-                isSaving = false
-                updateMenuBarIcon(recording: AppSettings.shared.isRecordingEnabled)
                 showSaveNotification(url: url)
             } catch {
-                isSaving = false
-                updateMenuBarIcon(recording: AppSettings.shared.isRecordingEnabled)
+                print("[AppDelegate] Save failed: \(error)")
                 showErrorAlert("Save failed: \(error.localizedDescription)")
             }
         }
@@ -208,15 +264,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        // Dashboard
+        let dashboard = NSMenuItem(title: "Show Dashboard", action: #selector(showDashboard), keyEquivalent: ",")
+        dashboard.target = self
+        menu.addItem(dashboard)
+
         // Open clips folder
         let open = NSMenuItem(title: "Open Clips Folder", action: #selector(menuOpenFolder), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
-
-        // Preferences
-        let prefs = NSMenuItem(title: "Preferences…", action: #selector(menuOpenPreferences), keyEquivalent: ",")
-        prefs.target = self
-        menu.addItem(prefs)
 
         menu.addItem(.separator())
 
@@ -236,15 +292,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(dir)
     }
 
-    @objc private func menuOpenPreferences() {
-        NSApp.activate(ignoringOtherApps: true)
-        if #available(macOS 13, *) {
-            NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-        } else {
-            NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
-        }
-    }
-
     // MARK: - Status bar icon
 
     private func updateMenuBarIcon(recording: Bool = false, saving: Bool = false) {
@@ -253,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: "Saving")
             button.image?.isTemplate = true
             button.contentTintColor = nil
-            button.toolTip = "ClipApp — saving clip…"
+            button.toolTip = "ClipApp — saving clip\u{2026}"
         } else if recording {
             button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")
             button.image?.isTemplate = false

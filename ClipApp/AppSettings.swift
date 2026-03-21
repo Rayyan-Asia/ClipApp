@@ -33,6 +33,11 @@ final class AppSettings: ObservableObject {
         didSet { ud.set(isSystemAudioEnabled, forKey: K.isSystemAudioEnabled) }
     }
 
+    /// UID of the selected mic device, or `nil` / `"default"` for the system default.
+    @Published var selectedMicDeviceUID: String {
+        didSet { ud.set(selectedMicDeviceUID, forKey: K.selectedMicDeviceUID) }
+    }
+
     // MARK: - Hotkey
 
     /// Carbon virtual key code (kVK_*). Default: 1 = 'S'
@@ -61,10 +66,11 @@ final class AppSettings: ObservableObject {
     private let ud = UserDefaults.standard
 
     private init() {
-        isRecordingEnabled   = ud.object(forKey: K.isRecordingEnabled)   as? Bool   ?? true
+        isRecordingEnabled   = ud.object(forKey: K.isRecordingEnabled)   as? Bool   ?? false
         windowDuration       = ud.object(forKey: K.windowDuration)       as? Double ?? 30.0
         isMicEnabled         = ud.object(forKey: K.isMicEnabled)         as? Bool   ?? true
         isSystemAudioEnabled = ud.object(forKey: K.isSystemAudioEnabled) as? Bool   ?? true
+        selectedMicDeviceUID = ud.string(forKey: K.selectedMicDeviceUID) ?? "default"
 
         if let path = ud.string(forKey: K.outputDirectory) {
             outputDirectory = URL(fileURLWithPath: path)
@@ -118,6 +124,7 @@ final class AppSettings: ObservableObject {
         static let outputDirectory      = "outputDirectory"
         static let isMicEnabled         = "isMicEnabled"
         static let isSystemAudioEnabled = "isSystemAudioEnabled"
+        static let selectedMicDeviceUID = "selectedMicDeviceUID"
         static let hotkeyKeyCode        = "hotkeyKeyCode"
         static let hotkeyModifiers      = "hotkeyModifiers"
     }

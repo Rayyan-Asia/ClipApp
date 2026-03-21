@@ -59,6 +59,11 @@ final class ScreenRecorder: NSObject, ObservableObject {
         cfg.queueDepth = 6
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = true
+        if #available(macOS 13.0, *) {
+            cfg.capturesAudio = true
+            cfg.sampleRate = 44100
+            cfg.channelCount = 2
+        }
 
         // 3. Create VTCompressionSession (hardware H.264)
         try setupCompressionSession(width: cfg.width, height: cfg.height)
@@ -68,8 +73,11 @@ final class ScreenRecorder: NSObject, ObservableObject {
         let output = StreamOutput(encoder: self)
         self.streamOutput = output
 
-        let s = SCStream(filter: filter, configuration: cfg, delegate: nil)
+        let s = SCStream(filter: filter, configuration: cfg, delegate: output)
         try s.addStreamOutput(output, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
+        if #available(macOS 13.0, *) {
+            try s.addStreamOutput(output, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
+        }
         try await s.startCapture()
         self.stream = s
 
@@ -82,8 +90,10 @@ final class ScreenRecorder: NSObject, ObservableObject {
         try? await stream?.stopCapture()
         stream = nil
         streamOutput = nil
-        VTCompressionSessionInvalidate(compressionSession!)
-        compressionSession = nil
+        if let session = compressionSession {
+            VTCompressionSessionInvalidate(session)
+            compressionSession = nil
+        }
         isRunning = false
         statusMessage = "Idle"
     }
@@ -124,7 +134,14 @@ final class ScreenRecorder: NSObject, ObservableObject {
         self.compressionSession = session
     }
 
-    // MARK: - Frame encoding
+    // MARK: - Frame encoding + system audio passthrough
+
+    nonisolated func appendSystemAudio(_ sampleBuffer: CMSampleBuffer) {
+        Task { @MainActor in
+            guard AppSettings.shared.isSystemAudioEnabled else { return }
+            circularBuffer.append(sampleBuffer, track: .audioSystem)
+        }
+    }
 
     nonisolated func encodeFrame(_ sampleBuffer: CMSampleBuffer) {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -166,12 +183,19 @@ final class ScreenRecorder: NSObject, ObservableObject {
 
 // MARK: - SCStreamOutput bridge (must be non-isolated)
 
-private final class StreamOutput: NSObject, SCStreamOutput {
+private final class StreamOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     private weak var encoder: ScreenRecorder?
     init(encoder: ScreenRecorder) { self.encoder = encoder }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen else { return }
-        encoder?.encodeFrame(sampleBuffer)
+        if type == .screen {
+            encoder?.encodeFrame(sampleBuffer)
+        } else if #available(macOS 13.0, *), type == .audio {
+            encoder?.appendSystemAudio(sampleBuffer)
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        print("[ScreenRecorder] Stream stopped with error: \(error.localizedDescription)")
     }
 }
