@@ -351,10 +351,12 @@ private extension AVAudioPCMBuffer {
 
 private extension AVAudioTime {
     func toCMTime() -> CMTime {
-        // Use 90000 as timescale — standard for MPEG, evenly divisible by common
-        // audio rates (44100, 48000) and video rates (24, 25, 30, 60).
         if isHostTimeValid {
-            let seconds = Double(hostTime) / Double(NSEC_PER_SEC)
+            // Convert mach_absolute_time ticks to nanoseconds using the proper
+            // timebase. On Apple Silicon the timebase is NOT 1:1 (~24ns/tick),
+            // so dividing by NSEC_PER_SEC directly gives the wrong result.
+            let nanos = AudioConvertHostTimeToNanos(hostTime)
+            let seconds = Double(nanos) / Double(NSEC_PER_SEC)
             return CMTimeMakeWithSeconds(seconds, preferredTimescale: 90000)
         }
         return CMTimeMakeWithSeconds(Double(sampleTime) / sampleRate, preferredTimescale: 90000)
