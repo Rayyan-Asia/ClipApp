@@ -129,6 +129,13 @@ final class ScreenRecorder: NSObject, ObservableObject {
                              value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_H264EntropyMode,
                              value: kVTH264EntropyMode_CABAC)
+        // Force a keyframe every 2 seconds (60 frames at 30fps).
+        // This limits how much the circular buffer loses when trimming to
+        // the first keyframe, and ensures the exported clip is seekable.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                             value: NSNumber(value: targetFPS * 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                             value: NSNumber(value: 2.0))
         VTCompressionSessionPrepareToEncodeFrames(session)
 
         self.compressionSession = session

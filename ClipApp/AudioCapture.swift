@@ -320,10 +320,12 @@ private extension AVAudioPCMBuffer {
 
 private extension AVAudioTime {
     func toCMTime() -> CMTime {
+        // Use 90000 as timescale — standard for MPEG, evenly divisible by common
+        // audio rates (44100, 48000) and video rates (24, 25, 30, 60).
         if isHostTimeValid {
             let seconds = Double(hostTime) / Double(NSEC_PER_SEC)
-            return CMTimeMakeWithSeconds(seconds, preferredTimescale: 44100)
+            return CMTimeMakeWithSeconds(seconds, preferredTimescale: 90000)
         }
-        return CMTimeMakeWithSeconds(Double(sampleTime) / sampleRate, preferredTimescale: 44100)
+        return CMTimeMakeWithSeconds(Double(sampleTime) / sampleRate, preferredTimescale: 90000)
     }
 }

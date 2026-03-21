@@ -3,8 +3,7 @@ import AVFoundation
 import CoreMedia
 
 /// Drains the CircularBuffer and muxes video + audio into a .mov file.
-/// The entire AVAssetWriter pipeline runs on a dedicated background queue
-/// to avoid MainActor interference.
+/// The entire AVAssetWriter pipeline runs on a dedicated background queue.
 final class ClipExporter {
 
     private let circularBuffer: CircularBuffer
@@ -19,7 +18,6 @@ final class ClipExporter {
 
     // MARK: - Public API
 
-    /// Call from MainActor to snapshot the output directory before dispatching.
     @MainActor
     func prepareOutputDirectory() {
         outputDirectory = AppSettings.shared.outputDirectory
@@ -27,16 +25,12 @@ final class ClipExporter {
 
     @discardableResult
     func exportClip() async throws -> URL {
-        // Snapshot settings on MainActor before going to background
         await prepareOutputDirectory()
 
         let (videoBuffers, micBuffers, systemBuffers) = circularBuffer.drain()
-
         print("[ClipExporter] Drained — video: \(videoBuffers.count), mic: \(micBuffers.count), sys: \(systemBuffers.count)")
 
-        guard !videoBuffers.isEmpty else {
-            throw ExportError.emptyBuffer
-        }
+        guard !videoBuffers.isEmpty else { throw ExportError.emptyBuffer }
 
         let decodableVideo = Array(videoBuffers.drop(while: { !$0.isSyncFrame }))
         guard !decodableVideo.isEmpty else {
@@ -54,7 +48,7 @@ final class ClipExporter {
 
         print("[ClipExporter] Writing \(decodableVideo.count) video, \(trimmedMic.count) mic, \(trimmedSys.count) sys")
 
-        let dir = outputDirectory  // already snapshotted
+        let dir = outputDirectory
 
         return try await withCheckedThrowingContinuation { continuation in
             let vBufs = decodableVideo
@@ -75,7 +69,7 @@ final class ClipExporter {
         }
     }
 
-    // MARK: - Synchronous export (runs entirely on background queue)
+    // MARK: - Synchronous export (background queue only)
 
     private func exportSync(
         video: [CMSampleBuffer],
@@ -89,7 +83,6 @@ final class ClipExporter {
             throw ExportError.invalidFormat
         }
 
-        // Create destination
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
@@ -119,24 +112,48 @@ final class ClipExporter {
 
         writer.startSession(atSourceTime: sessionStart)
 
-        // Write all tracks INTERLEAVED to avoid the writer stalling.
-        // AVAssetWriter for .mov expects roughly time-ordered samples across
-        // all inputs. Writing all video (0-30s) then audio (starting at 0s)
-        // causes the writer to buffer indefinitely.
-        writeInterleaved(
-            videoInput: videoInput, video: video,
-            audioTracks: [
-                micInput.map { (input: $0, buffers: mic) },
-                sysInput.map { (input: $0, buffers: sys) },
-            ].compactMap { $0 },
-            writer: writer
-        )
+        // Use Apple's recommended pull model: requestMediaDataWhenReady on
+        // separate serial queues per input. AVAssetWriter handles interleaving
+        // internally. A DispatchGroup coordinates completion of all inputs.
+        let group = DispatchGroup()
 
-        // Finish writing (blocking wait)
+        group.enter()
+        let videoQueue = DispatchQueue(label: "clip.write.video")
+        writePull(buffers: video, to: videoInput, on: videoQueue, writer: writer, label: "video") {
+            group.leave()
+        }
+
+        if let micInput {
+            group.enter()
+            let micQueue = DispatchQueue(label: "clip.write.mic")
+            writePull(buffers: mic, to: micInput, on: micQueue, writer: writer, label: "mic") {
+                group.leave()
+            }
+        }
+
+        if let sysInput {
+            group.enter()
+            let sysQueue = DispatchQueue(label: "clip.write.sys")
+            writePull(buffers: sys, to: sysInput, on: sysQueue, writer: writer, label: "sys") {
+                group.leave()
+            }
+        }
+
+        // Wait for all inputs to finish (timeout 30s for safety)
+        let groupResult = group.wait(timeout: .now() + 30.0)
+        if groupResult == .timedOut {
+            print("[ClipExporter] Input writing timed out after 30s")
+            // Mark any remaining inputs as finished so finishWriting can proceed
+            videoInput.markAsFinished()
+            micInput?.markAsFinished()
+            sysInput?.markAsFinished()
+        }
+
+        // Finish writing
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
-        let result = sem.wait(timeout: .now() + 15.0)
-        if result == .timedOut {
+        let finishResult = sem.wait(timeout: .now() + 15.0)
+        if finishResult == .timedOut {
             print("[ClipExporter] finishWriting timed out")
         }
 
@@ -157,73 +174,47 @@ final class ClipExporter {
         return destURL
     }
 
-    // MARK: - Interleaved writer
+    // MARK: - Pull-model writer (Apple's recommended pattern)
 
-    /// Writes video and audio buffers in roughly time-interleaved order so the
-    /// AVAssetWriter can mux them without stalling.
-    private func writeInterleaved(
-        videoInput: AVAssetWriterInput,
-        video: [CMSampleBuffer],
-        audioTracks: [(input: AVAssetWriterInput, buffers: [CMSampleBuffer])],
-        writer: AVAssetWriter
+    /// Uses requestMediaDataWhenReady to let AVAssetWriter pull data at its own
+    /// pace. Each input runs on its own serial queue. The writer handles
+    /// interleaving internally.
+    private func writePull(
+        buffers: [CMSampleBuffer],
+        to input: AVAssetWriterInput,
+        on queue: DispatchQueue,
+        writer: AVAssetWriter,
+        label: String,
+        completion: @escaping () -> Void
     ) {
-        var vi = 0
-        var audioIndices = audioTracks.map { _ in 0 }
-        var stallCount = 0
-        let maxStall = 5000  // 5 seconds of 1ms polls = give up
+        var index = 0
+        input.requestMediaDataWhenReady(on: queue) { [weak input] in
+            guard let input else { completion(); return }
 
-        while writer.status == .writing {
-            var didWrite = false
-
-            // Video
-            if vi < video.count, videoInput.isReadyForMoreMediaData {
-                if videoInput.append(video[vi]) {
-                    vi += 1
-                    didWrite = true
-                } else {
-                    print("[ClipExporter] video: append failed at \(vi), error: \(writer.error?.localizedDescription ?? "nil")")
-                    break
+            while input.isReadyForMoreMediaData {
+                guard writer.status == .writing else {
+                    print("[ClipExporter] \(label): writer no longer writing at \(index)")
+                    input.markAsFinished()
+                    completion()
+                    return
                 }
-            }
-
-            // Audio tracks
-            for (ai, track) in audioTracks.enumerated() {
-                let idx = audioIndices[ai]
-                if idx < track.buffers.count, track.input.isReadyForMoreMediaData {
-                    if track.input.append(track.buffers[idx]) {
-                        audioIndices[ai] += 1
-                        didWrite = true
-                    } else {
-                        print("[ClipExporter] audio[\(ai)]: append failed at \(idx), error: \(writer.error?.localizedDescription ?? "nil")")
-                        break
+                if index < buffers.count {
+                    if !input.append(buffers[index]) {
+                        print("[ClipExporter] \(label): append failed at \(index), error: \(writer.error?.localizedDescription ?? "nil")")
+                        input.markAsFinished()
+                        completion()
+                        return
                     }
+                    index += 1
+                } else {
+                    // All buffers written
+                    print("[ClipExporter] \(label): appended \(index)/\(buffers.count) buffers")
+                    input.markAsFinished()
+                    completion()
+                    return
                 }
             }
-
-            // Check completion
-            let videoDone = vi >= video.count
-            let audioDone = zip(audioIndices, audioTracks).allSatisfy { $0.0 >= $0.1.buffers.count }
-            if videoDone && audioDone { break }
-
-            if !didWrite {
-                stallCount += 1
-                if stallCount > maxStall {
-                    print("[ClipExporter] writeInterleaved: stalled for 5s, aborting (vi=\(vi)/\(video.count))")
-                    break
-                }
-                Thread.sleep(forTimeInterval: 0.001)
-            } else {
-                stallCount = 0
-            }
         }
-
-        print("[ClipExporter] video: appended \(vi)/\(video.count)")
-        for (ai, track) in audioTracks.enumerated() {
-            print("[ClipExporter] audio[\(ai)]: appended \(audioIndices[ai])/\(track.buffers.count)")
-        }
-
-        videoInput.markAsFinished()
-        audioTracks.forEach { $0.input.markAsFinished() }
     }
 
     // MARK: - Helpers
