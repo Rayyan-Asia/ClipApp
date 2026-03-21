@@ -41,9 +41,10 @@ final class ClipExporter {
         let sessionStart = CMSampleBufferGetPresentationTimeStamp(decodableVideo[0])
         let sessionEnd = CMSampleBufferGetPresentationTimeStamp(decodableVideo.last!)
 
-        // System audio is from SCK (same PTS timeline as video) — simple trim.
+        // System audio is from SCK (same PTS timeline as video) — trim to video range.
         let trimmedSys = systemBuffers.filter {
-            CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), sessionStart) >= 0
+            let pts = CMSampleBufferGetPresentationTimeStamp($0)
+            return CMTimeCompare(pts, sessionStart) >= 0 && CMTimeCompare(pts, sessionEnd) <= 0
         }
 
         // Mic audio uses AVAudioTime.hostTime (mach_absolute_time / NSEC_PER_SEC)
@@ -67,15 +68,30 @@ final class ClipExporter {
                     return Self.retimed(buf, newPTS: newPTS)
                 }
             } else {
-                // Same timeline — simple trim
+                // Same timeline — trim to video range
                 trimmedMic = micBuffers.filter {
-                    CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), sessionStart) >= 0
+                    let pts = CMSampleBufferGetPresentationTimeStamp($0)
+                    return CMTimeCompare(pts, sessionStart) >= 0 && CMTimeCompare(pts, sessionEnd) <= 0
                 }
             }
         } else {
             trimmedMic = []
         }
 
+        // Log PTS ranges for diagnosis
+        let vidStart = CMTimeGetSeconds(sessionStart)
+        let vidEnd = CMTimeGetSeconds(sessionEnd)
+        print("[ClipExporter] Video PTS range: \(vidStart)s — \(vidEnd)s (duration: \(vidEnd - vidStart)s)")
+        if let firstSys = trimmedSys.first, let lastSys = trimmedSys.last {
+            let s0 = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(firstSys))
+            let s1 = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(lastSys))
+            print("[ClipExporter] System audio PTS range: \(s0)s — \(s1)s")
+        }
+        if let firstMic = trimmedMic.first, let lastMic = trimmedMic.last {
+            let m0 = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(firstMic))
+            let m1 = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(lastMic))
+            print("[ClipExporter] Mic audio PTS range: \(m0)s — \(m1)s")
+        }
         print("[ClipExporter] Writing \(decodableVideo.count) video, \(trimmedMic.count) mic, \(trimmedSys.count) sys")
 
         let dir = outputDirectory
