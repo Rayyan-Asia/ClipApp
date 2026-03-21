@@ -50,10 +50,11 @@ final class CircularBuffer {
         lock.unlock()
     }
 
-    /// Return all retained sample buffers in chronological order, split by track.
+    /// Drains and clears all retained sample buffers, split by track.
     func drain() -> (video: [CMSampleBuffer], audioMic: [CMSampleBuffer], audioSystem: [CMSampleBuffer]) {
         lock.lock()
         let snapshot = entries
+        entries.removeAll()
         lock.unlock()
 
         var video: [CMSampleBuffer] = []
