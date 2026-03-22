@@ -7,6 +7,7 @@ import Carbon
 struct DashboardView: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var micDevices: [(uid: String, name: String)] = AudioCapture.availableInputDevices()
+    @State private var displays: [(id: CGDirectDisplayID, name: String, width: Int, height: Int)] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -95,6 +96,44 @@ struct DashboardView: View {
 
                 Divider()
 
+                // Display selection
+                VStack(alignment: .leading, spacing: 4) {
+                    Group {
+                        if displays.isEmpty {
+                            HStack {
+                                Text("Display")
+                                Spacer()
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        } else {
+                            Picker("Display", selection: Binding<UInt32>(
+                                get: { settings.selectedDisplayID },
+                                set: { newVal in
+                                    guard newVal != settings.selectedDisplayID else { return }
+                                    settings.selectedDisplayID = newVal
+                                }
+                            )) {
+                                Text("Auto (Primary)").tag(UInt32(0))
+                                ForEach(displays, id: \.id) { d in
+                                    Text(d.name).tag(d.id)
+                                }
+                            }
+                        }
+                    }
+                    .onAppear { refreshDisplays() }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text("Changing display will restart the capture.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Divider()
+
                 // Save location
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Save location")
@@ -162,6 +201,12 @@ struct DashboardView: View {
 
     private func refreshMicDevices() {
         micDevices = AudioCapture.availableInputDevices()
+    }
+
+    private func refreshDisplays() {
+        Task {
+            displays = await ScreenRecorder.availableDisplays()
+        }
     }
 
     // MARK: - Hotkey settings section

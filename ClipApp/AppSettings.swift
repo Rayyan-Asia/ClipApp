@@ -23,6 +23,11 @@ final class AppSettings: ObservableObject {
         didSet { ud.set(outputDirectory.path, forKey: K.outputDirectory) }
     }
 
+    /// CGDirectDisplayID of the display to capture, or 0 for "auto" (primary).
+    @Published var selectedDisplayID: UInt32 {
+        didSet { ud.set(Int(selectedDisplayID), forKey: K.selectedDisplayID) }
+    }
+
     // MARK: - Audio
 
     @Published var isMicEnabled: Bool {
@@ -71,6 +76,7 @@ final class AppSettings: ObservableObject {
         isMicEnabled         = ud.object(forKey: K.isMicEnabled)         as? Bool   ?? true
         isSystemAudioEnabled = ud.object(forKey: K.isSystemAudioEnabled) as? Bool   ?? true
         selectedMicDeviceUID = ud.string(forKey: K.selectedMicDeviceUID) ?? "default"
+        selectedDisplayID    = UInt32(ud.object(forKey: K.selectedDisplayID) as? Int ?? 0)
 
         if let path = ud.string(forKey: K.outputDirectory) {
             outputDirectory = URL(fileURLWithPath: path)
@@ -125,6 +131,7 @@ final class AppSettings: ObservableObject {
         static let isMicEnabled         = "isMicEnabled"
         static let isSystemAudioEnabled = "isSystemAudioEnabled"
         static let selectedMicDeviceUID = "selectedMicDeviceUID"
+        static let selectedDisplayID    = "selectedDisplayID"
         static let hotkeyKeyCode        = "hotkeyKeyCode"
         static let hotkeyModifiers      = "hotkeyModifiers"
     }

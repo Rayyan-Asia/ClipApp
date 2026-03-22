@@ -133,6 +133,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             .store(in: &cancellables)
 
+        // Display change → restart capture to pick up the new display
+        s.$selectedDisplayID
+            .dropFirst()
+            .removeDuplicates()
+            .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, AppSettings.shared.isRecordingEnabled else { return }
+                print("[AppDelegate] Display changed — restarting capture")
+                Task {
+                    await self.screenRecorder.stopCapture()
+                    self.circularBuffer.clear()
+                    try? await self.screenRecorder.startCapture()
+                }
+            }
+            .store(in: &cancellables)
+
         // Audio source toggles or mic device change → update SCK stream config
         Publishers.CombineLatest3(s.$isMicEnabled, s.$isSystemAudioEnabled, s.$selectedMicDeviceUID)
             .dropFirst()

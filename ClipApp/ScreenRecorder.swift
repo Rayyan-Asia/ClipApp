@@ -49,16 +49,28 @@ final class ScreenRecorder: NSObject, ObservableObject {
 
         let s = AppSettings.shared
 
-        // 1. Pick the main display (also triggers the Screen Recording permission prompt)
+        // 1. Pick the target display (also triggers the Screen Recording permission prompt)
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
+        let selectedID = s.selectedDisplayID
+        let display: SCDisplay
+        if selectedID != 0,
+           let match = content.displays.first(where: { $0.displayID == selectedID }) {
+            display = match
+        } else if let primary = content.displays.first {
+            display = primary
+        } else {
             throw RecorderError.noDisplay
         }
 
-        // 2. Build stream config
+        // 2. Build stream config — use actual pixel dimensions from CoreGraphics
+        //    to handle non-Retina external monitors and avoid exceeding encoder limits.
         let cfg = SCStreamConfiguration()
-        cfg.width  = display.width  * 2   // Retina
-        cfg.height = display.height * 2
+        let cgMode = CGDisplayCopyDisplayMode(display.displayID)
+        let pixelW = cgMode?.pixelWidth  ?? display.width * 2
+        let pixelH = cgMode?.pixelHeight ?? display.height * 2
+        cfg.width  = pixelW
+        cfg.height = pixelH
+        print("[ScreenRecorder] Display \(display.displayID): logical \(display.width)×\(display.height), capture \(pixelW)×\(pixelH)")
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
         cfg.queueDepth = 6
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
@@ -92,7 +104,22 @@ final class ScreenRecorder: NSObject, ObservableObject {
             }
         }
 
-        // 3. Create VTCompressionSession (hardware H.264)
+        // 3. Clamp to H.264 hardware encoder max (4096×2304 on Apple Silicon).
+        //    Scale down proportionally if the display exceeds this.
+        let maxW = 4096
+        let maxH = 2304
+        var encodeW = cfg.width
+        var encodeH = cfg.height
+        if encodeW > maxW || encodeH > maxH {
+            let scale = min(Double(maxW) / Double(encodeW), Double(maxH) / Double(encodeH))
+            encodeW = Int(Double(encodeW) * scale) & ~1  // keep even
+            encodeH = Int(Double(encodeH) * scale) & ~1
+            cfg.width = encodeW
+            cfg.height = encodeH
+            print("[ScreenRecorder] Clamped capture resolution to \(encodeW)×\(encodeH)")
+        }
+
+        // 4. Create VTCompressionSession (hardware H.264)
         try setupCompressionSession(width: cfg.width, height: cfg.height)
 
         // 4. Start SCStream
@@ -272,6 +299,31 @@ final class ScreenRecorder: NSObject, ObservableObject {
             guard status == noErr, let encoded else { return }
             buf.append(encoded, track: .video)
         }
+    }
+
+    // MARK: - Display enumeration
+
+    /// Returns the list of available displays from ScreenCaptureKit.
+    static func availableDisplays() async -> [(id: CGDirectDisplayID, name: String, width: Int, height: Int)] {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
+            return []
+        }
+        return content.displays.map { d in
+            (id: d.displayID, name: displayName(for: d), width: d.width, height: d.height)
+        }
+    }
+
+    /// Builds a human-readable name for a display (e.g. "Built-in Retina Display — 1728×1117").
+    private static func displayName(for display: SCDisplay) -> String {
+        // Try to get the localized name from CGDisplayCreateUUIDString or IOKit
+        let id = display.displayID
+        let w = display.width
+        let h = display.height
+
+        if CGDisplayIsBuiltin(id) != 0 {
+            return "Built-in Display — \(w)×\(h)"
+        }
+        return "Display \(id) — \(w)×\(h)"
     }
 
     // MARK: - Errors
